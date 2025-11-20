@@ -2,16 +2,10 @@ import time
 from collections import deque
 
 import cv2
-from transformers import pipeline
+from ultralytics import YOLO
 
-# ---- Hugging Face object detection setup ----
 
-# You can change model to another COCO-trained detector later.
-od_pipe = pipeline(
-    "object-detection",
-    model="facebook/detr-resnet-50",  # or any COCO detector
-    device="cpu"  # set to 0 if you have a GPU and CUDA
-)
+# ---------- States ----------
 
 STATE_FOCUSED = "FOCUSED"
 STATE_ON_PHONE = "ON_PHONE"
@@ -21,6 +15,9 @@ STATE_UNCERTAIN = "UNCERTAIN"
 
 class FocusTracker:
     def __init__(self, window_seconds=300):
+        """
+        Keep a rolling history of states over the last `window_seconds` seconds.
+        """
         self.window_seconds = window_seconds
         self.history = deque()  # list of (timestamp, state)
 
@@ -36,8 +33,8 @@ class FocusTracker:
 
     def focus_score(self):
         """
-        Returns average focus in [0,1] over the window.
-        FOCUSED = 1, ON_PHONE = 0, AWAY ignored (or treated as 0 depending on design).
+        Average focus in [0, 1] over the window.
+        FOCUSED = 1, ON_PHONE = 0, AWAY/UNCERTAIN ignored (for now).
         """
         values = []
         for ts, state in self.history:
@@ -45,26 +42,35 @@ class FocusTracker:
                 values.append(1.0)
             elif state == STATE_ON_PHONE:
                 values.append(0.0)
-            # You can decide to treat AWAY as 0.0, or ignore it.
         if not values:
             return None
         return sum(values) / len(values)
 
 
-def classify_state_from_detections(dets, person_score_thresh=0.6, phone_score_thresh=0.6):
+def classify_state_from_yolo(results, model_names,
+                             person_conf_thresh=0.5,
+                             phone_conf_thresh=0.5):
     """
-    dets: list of dicts from HF object-detection pipeline:
-          [{'score': ..., 'label': 'person', 'box': {...}}, ...]
+    Convert YOLOv8 detections into our high-level state.
+
+    results: a single `results` object from YOLO (results[0])
+    model_names: dict {class_id: class_name}
     """
     has_person = False
     has_phone = False
 
-    for d in dets:
-        label = d["label"].lower()
-        score = float(d["score"])
-        if label == "person" and score >= person_score_thresh:
+    if results.boxes is None or len(results.boxes) == 0:
+        return STATE_AWAY
+
+    for box in results.boxes:
+        cls_id = int(box.cls[0])
+        conf = float(box.conf[0])
+        label = str(model_names[cls_id]).lower()
+
+        if label == "person" and conf >= person_conf_thresh:
             has_person = True
-        elif label in {"cell phone", "mobile phone", "phone"} and score >= phone_score_thresh:
+        # COCO class name is "cell phone", but we handle a few variants just in case.
+        if ("phone" in label) and conf >= phone_conf_thresh:
             has_phone = True
 
     if not has_person:
@@ -78,6 +84,11 @@ def classify_state_from_detections(dets, person_score_thresh=0.6, phone_score_th
 
 
 def main():
+    # Load YOLOv8 (nano version for speed)
+    # This will auto-download yolov8n.pt the first time.
+    model = YOLO("yolov8n.pt")
+    model_names = model.names  # {id: name}
+
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         print("Cannot open camera")
@@ -86,9 +97,10 @@ def main():
     focus_tracker = FocusTracker(window_seconds=300)
     last_notify_time = 0
 
-    # Process at ~1 FPS to keep CPU usage reasonable
+    # Run detection at ~1 FPS to keep CPU usage reasonable
     target_interval = 1.0  # seconds
     last_infer_time = 0.0
+    last_state = STATE_UNCERTAIN
 
     while True:
         ret, frame = cap.read()
@@ -97,28 +109,24 @@ def main():
             break
 
         now = time.time()
-        state = None
+        state = last_state
 
-        # Only run the detector once per second (or so)
+        # Only run YOLO inference every `target_interval` seconds
         if now - last_infer_time >= target_interval:
             last_infer_time = now
 
-            # Resize for speed if you want
-            small_frame = cv2.resize(frame, (640, 480))
-            # HF pipeline can take numpy array (H, W, C) in RGB or BGR, depending on model.
-            # DETR expects RGB, so convert:
-            rgb_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+            # Resize for speed (YOLOv8 accepts arbitrary shapes, but 640 is default)
+            # You can skip this if your cam already outputs ~640x480.
+            # small_frame = cv2.resize(frame, (640, 480))
+            small_frame = frame  # try original first, adjust later if slow
 
-            dets = od_pipe(rgb_frame)
+            # Run inference; get first result
+            # `verbose=False` to avoid printing every frame
+            results = model(small_frame, verbose=False)[0]
 
-            state = classify_state_from_detections(dets)
+            state = classify_state_from_yolo(results, model_names)
+            last_state = state
             focus_tracker.add_state(state)
-
-        # If we didn't run inference this iteration, just use last known state
-        if not state and focus_tracker.history:
-            state = focus_tracker.history[-1][1]
-        elif not state:
-            state = STATE_UNCERTAIN
 
         score = focus_tracker.focus_score()
         if score is not None:
@@ -126,14 +134,13 @@ def main():
         else:
             text = state
 
-        # Draw text overlay on the original frame
+        # Draw overlay on frame
         cv2.putText(frame, text, (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
 
-        cv2.imshow("HF FocusCam (debug)", frame)
+        cv2.imshow("YOLOv8 FocusCam", frame)
 
-        # Simple "you are distracted" notification logic:
-        # look at last 20s of states
+        # Simple "you're on your phone a lot" notification:
         recent = [(t, s) for t, s in focus_tracker.history if now - t < 20]
         if recent:
             on_phone_ratio = sum(1 for t, s in recent if s == STATE_ON_PHONE) / len(recent)
